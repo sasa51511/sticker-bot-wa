@@ -1,13 +1,57 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, prepareWAMessageMedia, generateWAMessageFromContent, proto } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { videoToSticker, videoToSoundClip } = require('./convert');
+const { videoToSticker, audioToOggOpus, computeWaveform, videoToSoundClip } = require('./convert');
+const { attachAudio, installStickerAudioPatch } = require('./patch');
 const log = pino({ level: 'warn' });
-const PAIR_NUMBER = process.env.PAIR_NUMBER; // optional: bot number digits only, to get an 8-digit pairing code instead of QR
-const SEND_SOUND = process.env.SEND_SOUND !== '0'; // send the 5s mp4 with the original sound next to the sticker
+const PAIR_NUMBER = process.env.PAIR_NUMBER;
+const SOUND = process.env.SEND_SOUND !== '0';
+
+installStickerAudioPatch(proto);
+
+const AUDIO_MIMETYPE = 'audio/ogg; codecs=opus';
+
+// sticker with the video's own sound embedded in StickerMessage field 26
+async function sendSoundSticker(sock, jid, stickerBuf, oggPath, seconds, quoted) {
+  const audioBuf = fs.readFileSync(oggPath);
+  const upAudio = await prepareWAMessageMedia(
+    { audio: audioBuf, mimetype: AUDIO_MIMETYPE, seconds },
+    { upload: sock.waUploadToServer });
+  const waveform = await computeWaveform(oggPath);
+  const upSticker = await prepareWAMessageMedia(
+    { sticker: stickerBuf, isAnimated: true },
+    { upload: sock.waUploadToServer });
+
+  const a = upAudio.audioMessage;
+  const audioBytes = proto.Message.AudioMessage.encode(proto.Message.AudioMessage.create({
+    url: a.url,
+    mimetype: AUDIO_MIMETYPE,
+    fileSha256: a.fileSha256,
+    fileLength: a.fileLength,
+    seconds,
+    ptt: true,
+    mediaKey: a.mediaKey,
+    fileEncSha256: a.fileEncSha256,
+    directPath: a.directPath,
+    mediaKeyTimestamp: a.mediaKeyTimestamp || Math.floor(Date.now() / 1000),
+    waveform
+  })).finish();
+
+  const sticker = upSticker.stickerMessage;
+  sticker.isAnimated = true;
+  sticker.width = 512;
+  sticker.height = 512;
+  attachAudio(sticker.fileSha256, audioBytes);
+
+  const me = sock.user || {};
+  const userJid = jid.endsWith('@lid') && me.lid ? me.lid : me.id;
+  const message = generateWAMessageFromContent(jid, { stickerMessage: sticker }, { quoted, userJid });
+  await sock.relayMessage(jid, message.message, { messageId: message.key.id });
+  return message;
+}
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(process.env.AUTH_DIR || 'auth');
@@ -42,18 +86,37 @@ async function start() {
         m.message = inner;
         const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
         const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'stk-'));
-        const inp = path.join(tmp, 'in.mp4'), out = path.join(tmp, 'out.webp'), clipOut = path.join(tmp, 'out.mp4');
+        const inp = path.join(tmp, 'in.mp4');
+        const webp = path.join(tmp, 'out.webp');
+        const ogg = path.join(tmp, 'out.ogg');
+        const clip = path.join(tmp, 'clip.mp4');
         fs.writeFileSync(inp, buf);
-        await videoToSticker(inp, out);
-        await sock.sendMessage(jid, { sticker: fs.readFileSync(out) }, { quoted: m });
-        console.log('sticker sent', jid, fs.statSync(out).size);
-        if (SEND_SOUND) {
-          const clip = await videoToSoundClip(inp, clipOut);
-          if (clip) {
-            await sock.sendMessage(jid, { video: fs.readFileSync(clip), mimetype: 'video/mp4' }, { quoted: m });
-            console.log('sound clip sent', jid, fs.statSync(clip).size);
-          } else {
-            console.log('no audio in source, sticker only', jid);
+        await videoToSticker(inp, webp);
+        const stickerBuf = fs.readFileSync(webp);
+        console.log('sticker built', jid, stickerBuf.length);
+
+        let done = false;
+        if (SOUND) {
+          try {
+            const audio = await audioToOggOpus(inp, ogg, 3);
+            if (audio) {
+              await sendSoundSticker(sock, jid, stickerBuf, audio, 3, m);
+              console.log('sound sticker sent', jid, fs.statSync(audio).size);
+              done = true;
+            } else {
+              console.log('no audio in source, silent sticker only', jid);
+            }
+          } catch (e) {
+            console.error('sound sticker failed', e.message);
+          }
+        }
+        if (!done) {
+          await sock.sendMessage(jid, { sticker: stickerBuf }, { quoted: m });
+          console.log('sticker sent', jid, stickerBuf.length);
+          const mp4 = await videoToSoundClip(inp, clip);
+          if (mp4) {
+            await sock.sendMessage(jid, { video: fs.readFileSync(mp4), mimetype: 'video/mp4' }, { quoted: m });
+            console.log('sound clip sent', jid, fs.statSync(mp4).size);
           }
         }
         fs.rmSync(tmp, { recursive: true, force: true });
