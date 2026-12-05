@@ -4,9 +4,10 @@ const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { videoToSticker } = require('./convert');
+const { videoToSticker, videoToSoundClip } = require('./convert');
 const log = pino({ level: 'warn' });
 const PAIR_NUMBER = process.env.PAIR_NUMBER; // optional: bot number digits only, to get an 8-digit pairing code instead of QR
+const SEND_SOUND = process.env.SEND_SOUND !== '0'; // send the 5s mp4 with the original sound next to the sticker
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(process.env.AUTH_DIR || 'auth');
@@ -41,11 +42,20 @@ async function start() {
         m.message = inner;
         const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
         const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'stk-'));
-        const inp = path.join(tmp, 'in.mp4'), out = path.join(tmp, 'out.webp');
+        const inp = path.join(tmp, 'in.mp4'), out = path.join(tmp, 'out.webp'), clipOut = path.join(tmp, 'out.mp4');
         fs.writeFileSync(inp, buf);
         await videoToSticker(inp, out);
         await sock.sendMessage(jid, { sticker: fs.readFileSync(out) }, { quoted: m });
         console.log('sticker sent', jid, fs.statSync(out).size);
+        if (SEND_SOUND) {
+          const clip = await videoToSoundClip(inp, clipOut);
+          if (clip) {
+            await sock.sendMessage(jid, { video: fs.readFileSync(clip), mimetype: 'video/mp4' }, { quoted: m });
+            console.log('sound clip sent', jid, fs.statSync(clip).size);
+          } else {
+            console.log('no audio in source, sticker only', jid);
+          }
+        }
         fs.rmSync(tmp, { recursive: true, force: true });
       } catch (e) { console.error('fail', e.message); }
     }
