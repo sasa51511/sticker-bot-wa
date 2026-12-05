@@ -32,13 +32,13 @@ async function videoToSticker(input, output, { maxSeconds = 10, onStep = () => {
         await run(['-y', '-t', d.toFixed(3), '-i', input, '-vf', `${CROP},fps=12`, '-an',
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', mid], 60000);
       } catch (e) { onStep('decode failed: ' + String(e.message).slice(0, 80)); d = d * 0.6; continue; }
-      for (const q of [50, 30]) {
+      for (const [q, cl] of [[40, 4], [25, 4], [15, 4], [10, 3], [5, 2]]) {
         try {
           await run(['-y', '-i', mid, '-c:v', 'libwebp_anim', '-lossless', '0', '-quality', String(q),
-            '-compression_level', '6', '-loop', '0', '-pix_fmt', 'yuva420p', output], 25000);
+            '-compression_level', String(cl), '-loop', '0', '-pix_fmt', 'yuva420p', output], 20000);
         } catch (e) { onStep('webp failed q' + q + ': ' + String(e.message).slice(0, 60)); continue; }
         const size = fs.statSync(output).size;
-        onStep(`webp q${q} ${d.toFixed(2)}s ${size}b`);
+        onStep(`webp q${q}/cl${cl} ${d.toFixed(2)}s ${size}b`);
         if (size < MAX) return { file: output, seconds: d };
       }
       d = d * 0.6;
