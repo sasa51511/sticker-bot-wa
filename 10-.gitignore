@@ -1,0 +1,4 @@
+node_modules
+auth
+*.webp
+bot.log
