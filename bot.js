@@ -4,11 +4,13 @@ const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { videoToSticker, audioToOggOpus, computeWaveform, videoToSoundClip } = require('./convert');
+const { videoToSticker, audioToOggOpus, computeWaveform } = require('./convert');
 const { attachAudio, installStickerAudioPatch } = require('./patch');
 const log = pino({ level: 'warn' });
 const PAIR_NUMBER = process.env.PAIR_NUMBER;
 const SOUND = process.env.SEND_SOUND !== '0';
+const MAX_STICKER_SECONDS = 10;          // WhatsApp's animated sticker ceiling
+const MAX_VIDEO_BYTES = 15 * 1024 * 1024; // above this the video goes back as a document
 
 installStickerAudioPatch(proto);
 
@@ -83,24 +85,26 @@ async function start() {
         if (jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
         const isVid = !!inner.videoMessage || (inner.documentMessage && (inner.documentMessage.mimetype || '').startsWith('video/'));
         if (!isVid) continue;
+        const srcMime = inner.videoMessage?.mimetype || inner.documentMessage?.mimetype || 'video/mp4';
         m.message = inner;
         const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
+        console.log('video downloaded', jid, buf.length, 'bytes');
         const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'stk-'));
         const inp = path.join(tmp, 'in.mp4');
         const webp = path.join(tmp, 'out.webp');
         const ogg = path.join(tmp, 'out.ogg');
-        const clip = path.join(tmp, 'clip.mp4');
         fs.writeFileSync(inp, buf);
-        await videoToSticker(inp, webp);
+
+        const made = await videoToSticker(inp, webp, { maxSeconds: MAX_STICKER_SECONDS });
         const stickerBuf = fs.readFileSync(webp);
-        console.log('sticker built', jid, stickerBuf.length);
+        console.log('sticker built', jid, stickerBuf.length, 'bytes', made.seconds.toFixed(2) + 's');
 
         let done = false;
         if (SOUND) {
           try {
-            const audio = await audioToOggOpus(inp, ogg, 3);
+            const audio = await audioToOggOpus(inp, ogg, made.seconds);
             if (audio) {
-              await sendSoundSticker(sock, jid, stickerBuf, audio, 3, m);
+              await sendSoundSticker(sock, jid, stickerBuf, audio, Math.max(1, Math.round(made.seconds)), m);
               console.log('sound sticker sent', jid, fs.statSync(audio).size);
               done = true;
             } else {
@@ -113,11 +117,16 @@ async function start() {
         if (!done) {
           await sock.sendMessage(jid, { sticker: stickerBuf }, { quoted: m });
           console.log('sticker sent', jid, stickerBuf.length);
-          const mp4 = await videoToSoundClip(inp, clip);
-          if (mp4) {
-            await sock.sendMessage(jid, { video: fs.readFileSync(mp4), mimetype: 'video/mp4' }, { quoted: m });
-            console.log('sound clip sent', jid, fs.statSync(mp4).size);
-          }
+        }
+
+        // the whole original video back, sound included
+        if (buf.length <= MAX_VIDEO_BYTES) {
+          await sock.sendMessage(jid, { video: buf, mimetype: srcMime }, { quoted: m });
+          console.log('full video sent', jid, buf.length);
+        } else {
+          const ext = srcMime.includes('quicktime') ? '.mov' : srcMime.includes('webm') ? '.webm' : '.mp4';
+          await sock.sendMessage(jid, { document: buf, mimetype: srcMime, fileName: 'video' + ext }, { quoted: m });
+          console.log('full video sent as document', jid, buf.length);
         }
         fs.rmSync(tmp, { recursive: true, force: true });
       } catch (e) { console.error('fail', e.message); }
